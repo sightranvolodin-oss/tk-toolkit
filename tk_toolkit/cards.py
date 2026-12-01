@@ -177,12 +177,13 @@ def gather_points(objs, depsgraph, samples=200000, seed=3):
     return t[:, 0] + (t[:, 1] - t[:, 0]) * r1[:, None] + (t[:, 2] - t[:, 0]) * r2[:, None]
 
 
-def card_frame(points, side="FRONT"):
+def card_frame(points, side="FRONT", direction=None):
     """Vertical frame: u along the main horizontal direction, z up, n = facing."""
-    xy = points[:, :2] - points[:, :2].mean(axis=0)
-    cov = xy.T @ xy
-    w, v = np.linalg.eigh(cov)
-    d = v[:, np.argmax(w)]
+    if direction is None:
+        xy = points[:, :2] - points[:, :2].mean(axis=0)
+        _, vectors = np.linalg.eigh(xy.T @ xy)
+        direction = vectors[:, -1]
+    d = direction
     u = Vector((d[0], d[1], 0.0)).normalized()
     if abs(u.x) >= abs(u.y):
         if u.x < 0:
@@ -1451,7 +1452,7 @@ def _sources(context):
     return [o for o in context.selected_objects if o.type in HIGH_TYPES and o.visible_get()]
 
 
-def analyse(context, s):
+def analyse(context, s, segment=None):
     objs = _sources(context)
     if not objs:
         raise RuntimeError("Выделите геометрию (забор, решётку…)")
@@ -1459,7 +1460,7 @@ def analyse(context, s):
     pts = gather_points(objs, dg, samples=_SAMPLES["n"])
     if len(pts) == 0:
         raise RuntimeError("У выделенных объектов нет граней")
-    u, z, n = card_frame(pts, s.side)
+    u, z, n = card_frame(pts, s.side, segment[0] if segment else None)
     pu, pz, pn = project(pts, u, z, n)
     # exact extents from vertices, not samples
     allv = []
@@ -1474,6 +1475,15 @@ def analyse(context, s):
         "z0": float(vz.min()), "z1": float(vz.max()),
         "n0": float(vn.min()), "n1": float(vn.max()),
     }
+    if segment is not None:
+        axis, depth, start, end = segment
+        sign = 1 if np.dot(axis, u[:2]) > 0 else -1
+        if sign < 0:
+            start, end = (None if end is None else -end, None if start is None else -start)
+        if start is not None:
+            info["u0"] = start
+        if end is not None:
+            info["u1"] = end
     info["profile"] = None
     prof = top_profile(pu, pz, info["u0"], info["u1"]) if s.follow_profile else None
     if prof is not None:
@@ -1492,7 +1502,8 @@ def analyse(context, s):
     H_ = info["z1"] - info["z0"]
     mid = (pz > info["z0"] + 0.25 * H_) & (pz < info["z1"] - 0.25 * H_)
     nm = float(np.median(pn[mid])) if mid.sum() > 100 else info.get("n_card", (info["n0"] + info["n1"]) / 2)
-    info["n_card"] = min(max(nm, info["n0"]), info["n1"])
+    info["n_card"] = (-sign * depth if segment is not None
+                      else min(max(nm, info["n0"]), info["n1"]))
     score = 0.0
     info["period_rejected"] = None
     if s.period_mode == "AUTO":
@@ -2069,6 +2080,31 @@ def count_runs(context, min_length=1.0):
     return n
 
 
+def segment_faces(segments, face_mask, loop_xy, starts):
+    if len(segments) < 2:
+        return [(segments[0] if segments else None, face_mask)]
+
+    # Limit each projection to faces near its own side of the corner.
+    masks = []
+    for segment in segments:
+        axis, depth, start, end = segment
+        normal = np.array([-axis[1], axis[0]])
+        lateral = loop_xy @ normal
+        mask = (face_mask
+                & (np.minimum.reduceat(lateral, starts) <= depth + 0.10)
+                & (np.maximum.reduceat(lateral, starts) >= depth - 0.10))
+        if start is not None or end is not None:
+            along = loop_xy @ axis
+            if start is not None:
+                mask &= np.maximum.reduceat(along, starts) >= start - 0.05
+            if end is not None:
+                mask &= np.minimum.reduceat(along, starts) <= end + 0.05
+        if not mask.any():
+            return [(None, face_mask)]
+        masks.append((segment, mask))
+    return masks
+
+
 class TK_OT_card_batch(bpy.types.Operator):
     bl_idname = "tk.card_batch"
     bl_label = "Перила целиком"
@@ -2101,6 +2137,7 @@ class TK_OT_card_batch(bpy.types.Operator):
         wm = context.window_manager
         coll = srcs[0].users_collection[0] if srcs[0].users_collection else context.scene.collection
         run_objs, leftovers = [], []
+        run_owners = {}
         self._srcs = list(srcs)
         min_len = (self.min_length if self.properties.is_property_set("min_length")
                    else (0.25 if s.model_type == "NPM" else 1.0))
@@ -2128,6 +2165,7 @@ class TK_OT_card_batch(bpy.types.Operator):
             lt_ = np.empty(npoly, np.int64)
             me.polygons.foreach_get("loop_total", lt_)
             pc = np.add.reduceat(W[lv], ls_, axis=0) / lt_[:, None]
+            loop_xy = W[lv, :2]
             pmi = np.empty(npoly, np.int64)
             me.polygons.foreach_get("material_index", pmi)
             keep = np.zeros(len(parts), bool)        # parts that stay geometry
@@ -2137,12 +2175,16 @@ class TK_OT_card_batch(bpy.types.Operator):
                     continue
                 own = part_run[plab] == i
                 band = borrow_mask(pc, pmi, own, plab, part_line, r)
-                sub = RU.submesh(me, own | band, f"{src.name}_run{i}", mcache)
-                o = bpy.data.objects.new(f"{src.name}_run{i}", sub)
-                o.matrix_world = src.matrix_world
-                context.scene.collection.objects.link(o)
-                run_objs.append((o, r, src, i))
-                self._temp.append(o)
+                segments = RU.card_segments(r) if s.model_type == "NPM" else []
+                for j, (segment, mask) in enumerate(segment_faces(segments, own | band, loop_xy, ls_)):
+                    name = f"{src.name}_run{i}" if j == 0 else f"{src.name}_run{i}_end{j}"
+                    sub = RU.submesh(me, mask, name, mcache)
+                    o = bpy.data.objects.new(name, sub)
+                    o.matrix_world = src.matrix_world
+                    context.scene.collection.objects.link(o)
+                    run_objs.append((o, {**r, "segment": segment}, src, i))
+                    run_owners[o.name] = (src.name, i)
+                    self._temp.append(o)
             for p in left:
                 keep[p.idx] = True
             leftovers.append((src, keep[plab] if len(keep) else None, part_run, plab, mcache))
@@ -2164,10 +2206,10 @@ class TK_OT_card_batch(bpy.types.Operator):
         quick = {}
         s.period_mode = "NONE"
         try:
-            for j, (o, *_r) in enumerate(run_objs):
+            for j, (o, run, _src, _idx) in enumerate(run_objs):
                 yield 0.05 + 0.15 * j / len(run_objs), f"Обмер веток {j + 1}/{len(run_objs)}"
                 select_only(o)
-                inf = analyse(context, s)
+                inf = analyse(context, s, run["segment"])
                 o.hide_set(True)
                 # a railing band is not taller than ~2.5 m; taller means the profile
                 # wasn't found (or it isn't a railing) — such runs stay geometry
@@ -2243,8 +2285,8 @@ class TK_OT_card_batch(bpy.types.Operator):
         # leftovers: parts not converted (short runs, unassigned, failed runs) stay as geometry
         failed_ids = {}
         for oname, why in failed:
-            src_name = oname.split("_run")[0]
-            failed_ids.setdefault(src_name, []).append(int(oname.rsplit("_run", 1)[1]))
+            src_name, run_idx = run_owners[oname]
+            failed_ids.setdefault(src_name, []).append(run_idx)
         rest_objs = []
         for src, keepmask, part_run, plab, mcache in leftovers:
             mask = keepmask.copy() if keepmask is not None else np.zeros(len(src.data.polygons), bool)
@@ -2288,10 +2330,10 @@ class TK_OT_card_batch(bpy.types.Operator):
         rest = sum(len(c.data.polygons) for c in rest_objs)
         dropped = getattr(self, "_dropped", 0)
         self._dropped = 0
-        _last_batch.update(runs=len(run_objs), cards=len(cards), failed=list(failed),
+        _last_batch.update(runs=len(set(run_owners.values())), cards=len(cards), failed=list(failed),
                            card_polys=tri, rest_polys=rest, dropped_polys=dropped,
                            types=[(g["atlas"], g["n"], round(g["H"], 2)) for g in groups])
-        msg = (f"Веток: {len(run_objs)}, карточек: {len(cards)}, типов перил: {len(groups)}, "
+        msg = (f"Веток: {_last_batch['runs']}, карточек: {len(cards)}, типов перил: {len(groups)}, "
                f"полигонов в карточках: {tri}; "
                f"оставлено геометрией: {rest} полигонов")
         if dropped:
@@ -2310,19 +2352,26 @@ class TK_OT_card_batch(bpy.types.Operator):
         x0, y0, aw, ah = area
         cards, failed = [], []
         items = []
+        owners = {o.name: (src.name, i) for o, _r, src, i in run_objs}
         for o, r, src, i in run_objs:
             H, inf, plausible = quick[o.name]
             if not plausible:
                 failed.append((o.name, "высота больше 2,5 м — профиль не распознан"))
                 continue
             items.append((o.name, inf["length"], inf["height"]))
+        failed_owners = {owners[key] for key, _reason in failed}
+        missing = [item for item in items if owners[item[0]] in failed_owners]
+        failed.extend((key, "не удалось подготовить соседнюю сторону") for key, *_ in missing)
+        items = [item for item in items if owners[item[0]] not in failed_owners]
         # all at the best common density; if even the minimum doesn't fit, the shortest
         # runs stay geometry until the rest fits
         d, placed = best_run_packing(items, aw, ah, s.density_min, s.density_max)
         dropped = []
         while d is None and items:
             items.sort(key=lambda t: t[1] * t[2])
-            dropped.append(items.pop(0))
+            owner = owners[items[0][0]]
+            dropped.extend(item for item in items if owners[item[0]] == owner)
+            items = [item for item in items if owners[item[0]] != owner]
             d, placed = best_run_packing(items, aw, ah, s.density_min, s.density_max)
         for key, *_ in dropped:
             failed.append((key, f"не влезло в четверть при {s.density_min:g} px/м"))

@@ -98,3 +98,49 @@ _, parts, lines, runs, loose = R.analyse_mesh(vertices, probe)
 assert not loose
 assert sorted(len(run["parts"]) for run in runs if run["parts"]) == [13, 14, 14]
 assert all(-1 <= run["line"] < len(lines) for run in runs)
+
+# A single connected U-shaped handrail with loose posts needs three sides.
+# Rotate the entire assembly so snapping to world X/Y cannot pass the test.
+bm = bmesh.new()
+footprint = [(0, -0.04), (4, -0.04), (4, 0.8), (3.92, 0.8),
+             (3.92, 0.04), (0.08, 0.04), (0.08, 0.8), (0, 0.8)]
+rail = bm.faces.new([bm.verts.new((x, y, 1.0)) for x, y in footprint])
+extruded = bmesh.ops.extrude_face_region(bm, geom=[rail])
+bmesh.ops.translate(bm, verts=[v for v in extruded["geom"] if isinstance(v, bmesh.types.BMVert) and v not in rail.verts],
+                   vec=(0, 0, 0.04))
+for x in np.linspace(0.04, 3.96, 27):
+    box((x, 0, 0.5), (0.026, 0.026, 1.0))
+for x in (0.04, 3.96):
+    for y in np.linspace(0.12, 0.78, 8):
+        box((x, y, 0.5), (0.026, 0.026, 1.0))
+fence_mesh = bpy.data.meshes.new("SquareReturns")
+bm.to_mesh(fence_mesh)
+bm.free()
+fence_mesh.materials.append(mat)
+fence = bpy.data.objects.new("SquareReturns", fence_mesh)
+bpy.context.collection.objects.link(fence)
+rotation = Matrix.Rotation(0.41, 4, "Z")
+fence.matrix_world = rotation
+for obj in bpy.context.selected_objects:
+    obj.select_set(False)
+fence.select_set(True)
+bpy.context.view_layer.objects.active = fence
+s.atlas_name = "SquareReturns"
+s.ch_normal = False
+assert bpy.ops.tk.card_batch() == {"FINISHED"}
+assert K._last_batch["runs"] == 1 and K._last_batch["cards"] == 3, K._last_batch
+card = bpy.context.view_layer.objects.active
+local = rotation.inverted() @ card.matrix_world
+segments = [np.array([tuple(local @ card.data.vertices[i].co)[:2] for i in p.vertices])[:2]
+            for p in card.data.polygons]
+segments.sort(key=lambda p: -np.linalg.norm(p[0] - p[1]))
+main, *returns = segments
+for end in returns:
+    assert abs(np.dot(main[1] - main[0], end[1] - end[0])) < 1e-4
+    assert np.linalg.norm(main[:, None] - end[None, :], axis=2).min() < 1e-4
+alpha = K.M.image_array(bpy.data.images["SquareReturns_Opacity"])[..., 0]
+for face in card.data.polygons:
+    uv = np.array([tuple(card.data.uv_layers.active.data[i].uv) for i in face.loop_indices])
+    lo = np.floor(uv.min(0) * alpha.shape[0]).astype(int)
+    hi = np.ceil(uv.max(0) * alpha.shape[0]).astype(int)
+    assert alpha[lo[1]:hi[1], lo[0]:hi[0]].max() > 0.5

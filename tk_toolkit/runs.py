@@ -393,6 +393,61 @@ def attach_posts_to_rails(W, me, labels, parts, runs, loose, tolerance=0.08):
     return remaining
 
 
+def card_segments(run):
+    """Fit the long row of posts and any square returns at its ends in plan view."""
+    posts = []
+    for part in run["parts"]:
+        span = np.ptp(part.pts, axis=0)
+        if span[2] > 0.2 and span[2] > 3 * max(span[:2]):
+            posts.append(part)
+    if len(posts) < 6:
+        return []
+    xy = np.array([part.center for part in posts])
+    along = xy @ run["dir"]
+    lo, hi = np.quantile(along, [0.2, 0.8])
+    middle = xy[(along >= lo) & (along <= hi)]
+    if len(middle) < 4:
+        return []
+    centered = middle - middle.mean(axis=0)
+    values, vectors = np.linalg.eigh(centered.T @ centered)
+    axis = vectors[:, 1]
+    if axis @ run["dir"] < 0:
+        axis = -axis
+    if values[1] < 1e-6 or axis @ run["dir"] < math.cos(math.radians(12)):
+        return []
+    normal = np.array([-axis[1], axis[0]])
+    u, v = xy @ axis, xy @ normal
+    depth = float(np.median(middle @ normal))
+    width = float(np.median([np.ptp(p.pts[:, :2] @ normal) for p in posts]))
+    tolerance = max(0.02, 1.5 * width)
+    main = np.abs(v - depth) <= tolerance
+    if np.count_nonzero(main) < max(4, len(posts) // 2):
+        return []
+    ends = [float(u[main].min()), float(u[main].max())]
+    if ends[1] - ends[0] < 0.5:
+        return []
+    handled = main.copy()
+    corners = [None, None]
+    returns = []
+    for index, end in enumerate(ends):
+        at_end = ~main & (np.abs(u - end) <= 2 * tolerance)
+        if np.count_nonzero(at_end) < 3:
+            continue
+        reach = v[at_end] - depth
+        if (reach.min() < 0 < reach.max() or np.max(np.abs(reach)) < 0.15
+                or np.ptp(u[at_end]) > tolerance):
+            continue
+        corner = float(np.median(u[at_end]))
+        corners[index] = corner
+        returns.append((normal, -corner,
+                        depth if reach[0] > 0 else None,
+                        depth if reach[0] < 0 else None))
+        handled |= at_end
+    if not handled.all():
+        return []
+    return [(axis, depth, *corners), *returns]
+
+
 def analyse_mesh(W, me):
     lab, n = mesh_loose_parts(me)
     parts = describe_parts(W, lab, n)
