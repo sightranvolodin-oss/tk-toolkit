@@ -186,8 +186,8 @@ def split_runs(lines, gap=0.15):
             if len(far):
                 fu, fz = [us], [zs]
                 for j in far[:2000]:
-                    k = int(np.ceil(du[j] / (0.5 * gap)))
-                    t = np.linspace(0.0, 1.0, k + 1)[1:-1]
+                    steps = int(np.ceil(du[j] / (0.5 * gap)))
+                    t = np.linspace(0.0, 1.0, steps + 1)[1:-1]
                     fu.append(us[j] + t * du[j])
                     fz.append(zs[j] + t * (zs[j + 1] - zs[j]))
                 us, zs = np.concatenate(fu), np.concatenate(fz)
@@ -336,6 +336,63 @@ def merge_tiny(runs, min_len=0.25, gap=0.35):
         r["u1"] = r["u0"]
 
 
+def attach_posts_to_rails(W, me, labels, parts, runs, loose, tolerance=0.08):
+    """Attach a loose post to the actual edges of its rail, including bent rail ends."""
+    if not loose or not runs:
+        return loose
+    edges = np.empty(len(me.edges) * 2, dtype=np.int64)
+    me.edges.foreach_get("vertices", edges)
+    edges = edges.reshape(-1, 2)
+    owners = np.array([p.run if p.angle is not None else -1 for p in parts])
+    run_ids = owners[labels[edges[:, 0]]]
+    # Sort once so each branch only examines its own rail edges.
+    order = np.argsort(run_ids)
+    ordered_ids = run_ids[order]
+    rails = []
+    for idx, run in enumerate(runs):
+        lo, hi = np.searchsorted(ordered_ids, [idx, idx + 1])
+        if lo == hi:
+            continue
+        segment = W[edges[order[lo:hi]]]
+        a, b = segment[:, 0], segment[:, 1]
+        lower, upper = np.minimum(a, b) - tolerance, np.maximum(a, b) + tolerance
+        rails.append((idx, a, b - a, lower, upper, lower.min(0), upper.max(0)))
+    remaining = []
+    for post in loose:
+        span = np.ptp(post.pts, axis=0)
+        if post.angle is not None or span[2] <= max(span[:2]):
+            remaining.append(post)
+            continue
+        xy = post.center
+        best, distance = None, tolerance
+        for idx, start, delta, lower, upper, low, high in rails:
+            if (xy < low[:2]).any() or (xy > high[:2]).any() or post.zmax < low[2] or post.zmin > high[2]:
+                continue
+            near = ((lower[:, :2] <= xy) & (xy <= upper[:, :2])).all(1)
+            near &= (lower[:, 2] <= post.zmax) & (upper[:, 2] >= post.zmin)
+            if not near.any():
+                continue
+            a, v = start[near], delta[near]
+            norm = np.einsum("ij,ij->i", v[:, :2], v[:, :2])
+            t = np.clip(np.sum((xy - a[:, :2]) * v[:, :2], axis=1) / np.maximum(norm, 1e-16), 0, 1)
+            q = a + t[:, None] * v
+            ok = (q[:, 2] >= post.zmin - tolerance) & (q[:, 2] <= post.zmax + tolerance)
+            if ok.any():
+                gap = np.linalg.norm(q[ok, :2] - xy, axis=1).min()
+                if gap < distance:
+                    best, distance = idx, gap
+        if best is None:
+            remaining.append(post)
+            continue
+        run = runs[best]
+        post.run, post.line = best, run["line"]
+        run["parts"].append(post)
+        u = post.pts[:, :2] @ run["dir"]
+        run["u0"], run["u1"] = min(run["u0"], u.min()), max(run["u1"], u.max())
+        run["z0"], run["z1"] = min(run["z0"], post.zmin), max(run["z1"], post.zmax)
+    return remaining
+
+
 def analyse_mesh(W, me):
     lab, n = mesh_loose_parts(me)
     parts = describe_parts(W, lab, n)
@@ -345,6 +402,7 @@ def analyse_mesh(W, me):
     lines = find_lines(parts)
     left = attach_small(parts, lines)
     runs = split_runs(lines)
+    left = attach_posts_to_rails(W, me, lab, parts, runs, left)
     left = bar_rows(left, runs)
     merge_tiny(runs)
     return lab, parts, lines, runs, left

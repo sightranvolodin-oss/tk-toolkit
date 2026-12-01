@@ -75,3 +75,26 @@ a = K.M.image_array(bpy.data.images["Far_Opacity"])[..., 0]
 h = a.shape[0] // 2
 print("opacity per quarter LB/RB/LT/RT", a[:h, :h].mean(), a[:h, h:].mean(), a[h:, :h].mean(), a[h:, h:].mean())
 assert a[:h, h:].mean() > 0.001 and a[:h, :h].max() == 0 and a[h:].max() == 0
+
+
+# A wide rail with bars along its outer edge used to produce two coincident cards.
+# The freestanding parallel row and the rail on the next floor must remain separate.
+bm = bmesh.new()
+def box(center, size):
+    transform = Matrix.Translation(center) @ Matrix.Diagonal((*size, 1.0))
+    bmesh.ops.create_cube(bm, size=1.0, matrix=transform)
+
+for floor in (0.0, 3.0):
+    box((1.5, 0.0, floor + 1.0), (3.0, 0.8, 0.06))
+    for i in range(13):
+        box((i * 0.25, 0.4, floor + 0.5), (0.03, 0.03, 1.0))
+for i in range(13):
+    box((i * 0.25, 0.7, 0.5), (0.03, 0.03, 1.0))
+probe = bpy.data.meshes.new("OffsetPosts")
+bm.to_mesh(probe)
+bm.free()
+vertices = np.array([tuple(v.co) for v in probe.vertices])
+_, parts, lines, runs, loose = R.analyse_mesh(vertices, probe)
+assert not loose
+assert sorted(len(run["parts"]) for run in runs if run["parts"]) == [13, 14, 14]
+assert all(-1 <= run["line"] < len(lines) for run in runs)
