@@ -2150,7 +2150,7 @@ class TK_OT_card_batch(bpy.types.Operator):
             me.vertices.foreach_get("co", co)
             mw = np.array([list(r) for r in src.matrix_world])
             W = co.reshape(-1, 3) @ mw[:3, :3].T + mw[:3, 3]
-            lab, parts, lines, runs, left = RU.analyse_mesh(W, me)
+            lab, parts, lines, runs, left = RU.analyse_mesh(W, me, bent_rails=s.model_type == "NPM")
             npoly = len(me.polygons)
             ls_ = np.empty(npoly, np.int64)
             me.polygons.foreach_get("loop_start", ls_)
@@ -2175,7 +2175,7 @@ class TK_OT_card_batch(bpy.types.Operator):
                     continue
                 own = part_run[plab] == i
                 band = borrow_mask(pc, pmi, own, plab, part_line, r)
-                segments = RU.card_segments(r) if s.model_type == "NPM" else []
+                segments = (r.get("segments") or RU.card_segments(r)) if s.model_type == "NPM" else []
                 for j, (segment, mask) in enumerate(segment_faces(segments, own | band, loop_xy, ls_)):
                     name = f"{src.name}_run{i}" if j == 0 else f"{src.name}_run{i}_end{j}"
                     sub = RU.submesh(me, mask, name, mcache)

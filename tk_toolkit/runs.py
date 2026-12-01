@@ -448,7 +448,86 @@ def card_segments(run):
     return [(axis, depth, *corners), *returns]
 
 
-def analyse_mesh(W, me):
+def add_bent_rails(W, me, labels, parts, runs, left):
+    """Build a run for a flat rail that changes direction and serves loose posts."""
+    loose_posts = [p for p in left if p.angle is None and p.zmax - p.zmin > 0.2
+                   and np.ptp(p.pts[:, :2], axis=0).max() < 0.15]
+    if len(loose_posts) < 3:
+        return left
+    flat_rails = [p for p in left if p.zmax - p.zmin < 0.12
+                  and np.ptp(p.pts[:, :2], axis=0).min() > 0.15]
+    if not flat_rails:
+        return left
+    edges = np.empty(len(me.edges) * 2, dtype=np.int64)
+    me.edges.foreach_get("vertices", edges)
+    edges = edges.reshape(-1, 2)
+    edge_parts = labels[edges[:, 0]]
+    used = set()
+    for rail in flat_rails:
+        posts = [p for p in loose_posts if p.idx not in used
+                 and abs(p.zmax - rail.zmin) <= 0.08]
+        xy = np.array([p.center for p in posts])
+        if len(posts) < 3:
+            continue
+        ends = W[edges[edge_parts == rail.idx], :2]
+        step = ends[:, 1] - ends[:, 0]
+        lengths = np.linalg.norm(step, axis=1)
+        pending = np.ones(len(posts), dtype=bool)
+        segments = []
+        for i in np.argsort(-lengths, kind="stable"):
+            if lengths[i] < 0.20:
+                break
+            axis = step[i] / lengths[i]
+            normal = np.array([-axis[1], axis[0]])
+            along, lateral = (xy - ends[i, 0]) @ axis, (xy - ends[i, 0]) @ normal
+            near = (along >= -0.07) & (along <= lengths[i] + 0.07) & (abs(lateral) <= 0.08)
+            if np.count_nonzero(near & pending) < 3:
+                continue
+            depth = float(np.median(xy[near] @ normal))
+            bounds = np.sort(ends[i] @ axis)
+            segments.append((axis, depth, *bounds))
+            pending &= ~near
+        if len(segments) < 2:
+            continue
+        # A rail with an unsupported side should stay available as geometry.
+        rail_xy = rail.pts[:, :2]
+        covered = np.zeros(len(rail_xy), dtype=bool)
+        for axis, depth, start, end in segments:
+            normal = np.array([-axis[1], axis[0]])
+            u = rail_xy @ axis
+            covered |= (u >= start - 0.12) & (u <= end + 0.12) & (abs(rail_xy @ normal - depth) <= 0.12)
+        if not covered.all():
+            continue
+        # Meet at the intersection of the post centerlines for adjacent sides.
+        segments = [list(s) for s in segments]
+        for i, (axis, depth, *_bounds) in enumerate(segments):
+            for other in segments[:i]:
+                other_axis, other_depth, *_ = other
+                if abs(axis @ other_axis) > math.cos(math.radians(30)):
+                    continue
+                normals = [[-axis[1], axis[0]], [-other_axis[1], other_axis[0]]]
+                corner = np.linalg.solve(normals, [depth, other_depth])
+                s, t = float(corner @ axis), float(corner @ other_axis)
+                own, peer = segments[i], other
+                j = 2 + int(abs(s - own[3]) < abs(s - own[2]))
+                k = 2 + int(abs(t - peer[3]) < abs(t - peer[2]))
+                if abs(s - own[j]) < 0.12 and abs(t - peer[k]) < 0.12:
+                    own[j], peer[k] = s, t
+        members = [rail, *(p for p, missed in zip(posts, pending) if not missed)]
+        axis = segments[0][0]
+        u = rail.pts[:, :2] @ axis
+        idx = len(runs)
+        runs.append({"line": -1, "dir": axis, "nrm": np.array([-axis[1], axis[0]]),
+                     "u0": float(u.min()), "u1": float(u.max()), "parts": members,
+                     "z0": min(p.zmin for p in members), "z1": max(p.zmax for p in members),
+                     "segments": segments})
+        for part in members:
+            part.run = idx
+            used.add(part.idx)
+    return [p for p in left if p.idx not in used]
+
+
+def analyse_mesh(W, me, *, bent_rails=False):
     lab, n = mesh_loose_parts(me)
     parts = describe_parts(W, lab, n)
     pm = part_materials(me, lab, n)
@@ -458,6 +537,23 @@ def analyse_mesh(W, me):
     left = attach_small(parts, lines)
     runs = split_runs(lines)
     left = attach_posts_to_rails(W, me, lab, parts, runs, left)
+    if bent_rails:
+        # Some posts were assigned by proximity to a line on another level.
+        # Retry the resulting fragments against rail edges on their own level.
+        short = [r for r in runs if r["u1"] - r["u0"] < 0.25]
+        fragments = [p for r in short for p in r["parts"] if p.angle is None]
+        if fragments:
+            attach_posts_to_rails(W, me, lab, parts, runs, fragments)
+            for r in short:
+                r["parts"] = [p for p in r["parts"] if runs[p.run] is r]
+                if r["parts"]:
+                    u = np.concatenate([p.pts[:, :2] @ r["dir"] for p in r["parts"]])
+                    r["u0"], r["u1"] = float(u.min()), float(u.max())
+                    r["z0"] = min(p.zmin for p in r["parts"])
+                    r["z1"] = max(p.zmax for p in r["parts"])
+                else:
+                    r["u1"] = r["u0"]
+        left = add_bent_rails(W, me, lab, parts, runs, left)
     left = bar_rows(left, runs)
     merge_tiny(runs)
     return lab, parts, lines, runs, left

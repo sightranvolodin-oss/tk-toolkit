@@ -144,3 +144,32 @@ for face in card.data.polygons:
     lo = np.floor(uv.min(0) * alpha.shape[0]).astype(int)
     hi = np.ceil(uv.max(0) * alpha.shape[0]).astype(int)
     assert alpha[lo[1]:hi[1], lo[0]:hi[0]].max() > 0.5
+
+# A connected L-shaped rail has no dominant axis. Its posts must all be
+# assigned to the same source run, which then bakes onto two joined sides.
+bm = bmesh.new()
+outline = [(0, 0), (3, 0), (3, 0.05), (0.05, 0.05), (0.05, 3), (0, 3)]
+rail = bm.faces.new([bm.verts.new((x, y, 1.0)) for x, y in outline])
+extrusion = bmesh.ops.extrude_face_region(bm, geom=[rail])
+bmesh.ops.translate(bm, verts=[v for v in extrusion["geom"]
+                                if isinstance(v, bmesh.types.BMVert) and v not in rail.verts],
+                   vec=(0, 0, 0.025))
+for distance in np.linspace(0.1, 2.95, 25):
+    box((distance, 0.025, 0.5), (0.03, 0.03, 1.0))
+    box((0.025, distance, 0.5), (0.03, 0.03, 1.0))
+corner_mesh = bpy.data.meshes.new("BentRail")
+bm.to_mesh(corner_mesh)
+bm.free()
+corner_mesh.materials.append(mat)
+corner = bpy.data.objects.new("BentRail", corner_mesh)
+bpy.context.collection.objects.link(corner)
+for obj in bpy.context.selected_objects:
+    obj.select_set(False)
+corner.select_set(True)
+bpy.context.view_layer.objects.active = corner
+s.atlas_name = "BentRail"
+s.batch_rest = "KEEP"
+assert bpy.ops.tk.card_batch() == {"FINISHED"}
+assert K._last_batch["runs"] == 1 and K._last_batch["cards"] == 2, K._last_batch
+assert K._last_batch["rest_polys"] == 0 and K._last_batch["dropped_polys"] == 0
+assert not any(obj.name.startswith("BentRail_остаток") for obj in bpy.context.scene.objects)
